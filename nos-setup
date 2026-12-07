@@ -496,7 +496,6 @@ install_scripted_pkg() {
     echo "$name is already the newest version."
     return 0
   fi
-  echo "Fetching $name..."
   local work
   work="$(mktemp -d)"
   # Keep the real filename: extract_archive dispatches on the extension, so a
@@ -535,10 +534,8 @@ install_scripted_pkg() {
     echo "${RED}E:${RESET} $name archive did not contain a native binary." >&2
     rm -rf "$work"; return 1
   fi
-  echo "Setting up $name ..."
   install -m 755 "$found" "${LOCAL_BIN}/${bin}"
   rm -rf "$work"
-  echo "${GREEN}${BOLD}Installed:${RESET} $name"
 }
 
 remove_scripted_pkg() {
@@ -548,9 +545,7 @@ remove_scripted_pkg() {
   if ! scripted_installed "$name"; then
     echo "${RED}E:${RESET} $name is not installed." >&2; return 1
   fi
-  echo "Removing $name ..."
   rm -f "${LOCAL_BIN}/${bin}"
-  echo "${GREEN}${BOLD}Removed:${RESET} $name"
 }
 
 scripted_version() {
@@ -568,6 +563,9 @@ scripted_version() {
       argv=(--version)
     fi
     v="$("${LOCAL_BIN}/${SCRIPT_BIN[$name]}" "${argv[@]}" 2>/dev/null | head -n1 | tr -d '\r' || true)"
+    local num
+    num="$(printf '%s\n' "$v" | grep -oE '[0-9]+(\.[0-9]+)+' | head -n1 || true)"
+    [[ -n "$num" ]] && v="$num"
   fi
   printf '%s' "${v:-unknown}"
 }
@@ -589,33 +587,15 @@ cmd_install() {
     fi
   done
 
-  # Prebuilt release installs (kept as an internal fast path). If a release
-  # asset is missing or moved upstream, fall back to nixpkgs.
-  local -a scripted_failed=()
-  if (( ${#scripted[@]} > 0 )); then
-    local name
-    for name in "${scripted[@]}"; do
-      install_scripted_pkg "$name" || scripted_failed+=("$name")
-    done
-    if (( ${#rest[@]} == 0 && ${#scripted_failed[@]} == 0 )); then return 0; fi
-    if (( ${#scripted_failed[@]} > 0 )); then
-      echo "${YELLOW}W:${RESET} prebuilt install unavailable for: ${scripted_failed[*]}, trying nixpkgs." >&2
-      rest+=("${scripted_failed[@]}")
-    fi
-    echo
-  fi
-  set -- "${rest[@]}"
-  if (( $# == 0 )); then return 0; fi
-
   load_packages
   local -A inlist=()
   local p
   for p in "${PACKAGES[@]+"${PACKAGES[@]}"}"; do inlist[$p]=1; done
 
-  fill_query "$@"
+  fill_query "${rest[@]+"${rest[@]}"}"
 
-  local -a new=() exists=() notfound=()
-  for arg in "$@"; do
+  local -a new=() exists=() notfound=() new_scripted=() exists_scripted=()
+  for arg in "${rest[@]+"${rest[@]}"}"; do
     if [[ -n "${inlist[$arg]:-}" ]]; then
       exists+=("$arg")
     elif (( QUERY_OK )) && [[ -z "${QVER[$arg]:-}" ]]; then
@@ -625,8 +605,19 @@ cmd_install() {
       new+=("$arg")
     fi
   done
+  for arg in "${scripted[@]+"${scripted[@]}"}"; do
+    local canon
+    canon="$(scripted_canon "$arg")" || canon="$arg"
+    if scripted_installed "$canon"; then
+      exists_scripted+=("$arg")
+    else
+      new_scripted+=("$arg")
+    fi
+  done
 
-  for p in "${exists[@]+"${exists[@]}"}"; do echo "$p is already the newest version."; done
+  for p in "${exists[@]+"${exists[@]}"}" "${exists_scripted[@]+"${exists_scripted[@]}"}"; do
+    echo "$p is already the newest version."
+  done
 
   if (( ${#notfound[@]} > 0 )); then
     echo "${RED}E:${RESET} Unable to locate: ${notfound[*]}" >&2
@@ -635,43 +626,68 @@ cmd_install() {
     for pat in "${notfound[@]}"; do
       cmd_search "$pat" >&2 || true
     done
-    (( ${#new[@]} )) || return 1
   fi
 
-  if (( ${#new[@]} == 0 )); then echo "Nothing to do."; return 0; fi
+  local -a all_new=("${new_scripted[@]+"${new_scripted[@]}"}" "${new[@]+"${new[@]}"}")
+  if (( ${#all_new[@]} == 0 )); then
+    if (( ${#notfound[@]} )); then return 1; fi
+    echo "Nothing to do."; return 0
+  fi
 
   echo
   echo "The following ${BOLD}NEW${RESET} packages will be installed:"
-  echo "  ${BLUE}${BOLD}${new[*]}${RESET}"
-  echo "0 upgraded, ${#new[@]} newly installed, 0 to remove and 0 not upgraded."
+  echo "  ${BLUE}${BOLD}${all_new[*]}${RESET}"
+  echo "0 upgraded, ${#all_new[@]} newly installed, 0 to remove and 0 not upgraded."
   echo
   confirm "Do you want to continue?" || { echo "Abort."; return 1; }
 
-  echo "Fetching ${BOLD}${new[*]}${RESET}..."
-  local out
-  if ! out="$(profile_install_batch "${new[@]}" 2>&1)"; then
-    if printf '%s' "$out" | grep -qi 'already installed'; then
-      :
+  echo "Fetching ${BOLD}${all_new[*]}${RESET}..."
+  local -a installed_scripted=() scripted_failed=()
+  local name
+  for name in "${new_scripted[@]+"${new_scripted[@]}"}"; do
+    if install_scripted_pkg "$name"; then
+      installed_scripted+=("$name")
     else
-      echo "${RED}E:${RESET} failed to install ${new[*]}." >&2
-      printf '%s\n' "$out" | tail -n 15 | sed 's/^/  /' >&2
-      return 1
+      scripted_failed+=("$name")
     fi
+  done
+  if (( ${#scripted_failed[@]} > 0 )); then
+    echo "${YELLOW}W:${RESET} prebuilt install unavailable for: ${scripted_failed[*]}, trying nixpkgs." >&2
+    new+=("${scripted_failed[@]}")
   fi
 
-  PACKAGES+=("${new[@]}")
-  save_packages
-  regenerate_nix
+  if (( ${#new[@]} > 0 )); then
+    local out
+    if ! out="$(profile_install_batch "${new[@]}" 2>&1)"; then
+      if printf '%s' "$out" | grep -qi 'already installed'; then
+        :
+      else
+        echo "${RED}E:${RESET} failed to install ${new[*]}." >&2
+        printf '%s\n' "$out" | tail -n 15 | sed 's/^/  /' >&2
+        return 1
+      fi
+    fi
 
-  for p in "${new[@]}"; do
+    PACKAGES+=("${new[@]}")
+    save_packages
+    regenerate_nix
+  fi
+
+  for name in "${installed_scripted[@]+"${installed_scripted[@]}"}"; do
+    echo "Setting up ${name} ($(scripted_version "$name")) ..."
+  done
+  for p in "${new[@]+"${new[@]}"}"; do
     echo "Setting up ${p}${QVER[$p]:+ (${QVER[$p]})} ..."
   done
   echo
-  echo "${GREEN}${BOLD}Installed:${RESET} ${new[*]}"
+
+  local -a installed_all=("${installed_scripted[@]+"${installed_scripted[@]}"}" "${new[@]+"${new[@]}"}")
+  echo "${GREEN}${BOLD}Installed:${RESET} ${installed_all[*]}"
 }
 
 cmd_remove() {
   if (( $# == 0 )); then echo "E: No packages given for removal." >&2; return 1; fi
+
   local -a scripted=() rest=() arg
   for arg in "$@"; do
     if is_scripted "$arg"; then
@@ -683,55 +699,75 @@ cmd_remove() {
       return 1
     fi
   done
-  local scripted_rc=0
-  if (( ${#scripted[@]} > 0 )); then
-    local name
-    for name in "${scripted[@]}"; do remove_scripted_pkg "$name" || scripted_rc=1; done
-    if (( ${#rest[@]} == 0 )); then return "$scripted_rc"; fi
-    echo
-  fi
-  set -- "${rest[@]}"
-  if (( $# == 0 )); then return 0; fi
 
   load_packages
   local -A inlist=() gone_set=()
   local p
   for p in "${PACKAGES[@]+"${PACKAGES[@]}"}"; do inlist[$p]=1; done
-  local -a gone=() missing=()
-  for p in "$@"; do
-    if [[ -n "${inlist[$p]:-}" ]]; then gone+=("$p"); gone_set[$p]=1; else missing+=("$p"); fi
+
+  local -a gone=() missing=() gone_scripted=() missing_scripted=()
+  for p in "${rest[@]+"${rest[@]}"}"; do
+    if [[ -n "${inlist[$p]:-}" ]]; then
+      gone+=("$p"); gone_set[$p]=1
+    else
+      missing+=("$p")
+    fi
   done
-  for p in "${missing[@]+"${missing[@]}"}"; do echo "${RED}E:${RESET} $p is not installed." >&2; done
-  if (( ${#gone[@]} == 0 )); then
-    if (( ${#missing[@]} )); then return 1; fi
+  local canon
+  for arg in "${scripted[@]+"${scripted[@]}"}"; do
+    canon="$(scripted_canon "$arg")" || canon="$arg"
+    if scripted_installed "$canon"; then
+      gone_scripted+=("$arg")
+    else
+      missing_scripted+=("$arg")
+    fi
+  done
+
+  for p in "${missing[@]+"${missing[@]}"}" "${missing_scripted[@]+"${missing_scripted[@]}"}"; do
+    echo "${RED}E:${RESET} $p is not installed." >&2
+  done
+
+  local -a all_gone=("${gone_scripted[@]+"${gone_scripted[@]}"}" "${gone[@]+"${gone[@]}"}")
+  if (( ${#all_gone[@]} == 0 )); then
+    if (( ${#missing[@]} + ${#missing_scripted[@]} )); then return 1; fi
     echo "Nothing to do."; return 0
   fi
 
   echo
   echo "The following packages will be ${BOLD}${RED}REMOVED${RESET}:"
-  echo "  ${BLUE}${BOLD}${gone[*]}${RESET}"
+  echo "  ${BLUE}${BOLD}${all_gone[*]}${RESET}"
   echo
   confirm "Do you want to continue?" || { echo "Abort."; return 1; }
 
-  for p in "${gone[@]}"; do echo "Removing $p ..."; done
+  for p in "${all_gone[@]}"; do echo "Removing $p ..."; done
 
-  # Profile first: if nix refuses, the package list must keep matching reality.
-  if ! profile_remove_many "${gone[@]}"; then
-    echo "${RED}E:${RESET} could not remove ${gone[*]} from the nix profile." >&2
-    echo "   Package list left unchanged so 'nos list' still matches the profile." >&2
-    return 1
+  local rc=0 name
+  local -a removed_all=()
+  for name in "${gone_scripted[@]+"${gone_scripted[@]}"}"; do
+    if remove_scripted_pkg "$name"; then removed_all+=("$name"); else rc=1; fi
+  done
+
+  if (( ${#gone[@]} > 0 )); then
+    # Profile first: if nix refuses, the package list must keep matching reality.
+    if ! profile_remove_many "${gone[@]}"; then
+      echo "${RED}E:${RESET} could not remove ${gone[*]} from the nix profile." >&2
+      echo "   Package list left unchanged so 'nos list' still matches the profile." >&2
+      return 1
+    fi
+
+    local -a kept=()
+    for p in "${PACKAGES[@]+"${PACKAGES[@]}"}"; do
+      if [[ -z "${gone_set[$p]:-}" ]]; then kept+=("$p"); fi
+    done
+    PACKAGES=("${kept[@]+"${kept[@]}"}")
+    save_packages
+    regenerate_nix
+    removed_all+=("${gone[@]}")
   fi
 
-  local -a kept=()
-  for p in "${PACKAGES[@]+"${PACKAGES[@]}"}"; do
-    if [[ -z "${gone_set[$p]:-}" ]]; then kept+=("$p"); fi
-  done
-  PACKAGES=("${kept[@]+"${kept[@]}"}")
-  save_packages
-  regenerate_nix
-
   echo
-  echo "${GREEN}${BOLD}Removed:${RESET} ${gone[*]}"
+  echo "${GREEN}${BOLD}Removed:${RESET} ${removed_all[*]}"
+  return "$rc"
 }
 
 cmd_purge() { cmd_remove "$@"; }
