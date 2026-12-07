@@ -5,6 +5,7 @@ packages through the Nix profile, so most installs finish in seconds instead of
 running a full system rebuild.
 
 ## Install
+(Notice: This contains rm -rf commands. If this makes you nervous, it is not required.)
 
 ```bash
 cd ~/
@@ -13,7 +14,7 @@ cd NOS
 chmod +x nos-setup
 ./nos-setup
 cd ~/
-rm -f NOS
+rm -rf NOS
 ```
 
 The installer checks that you are on NixOS, tunes `/etc/nixos/nix.conf` (binary
