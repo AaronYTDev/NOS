@@ -1,0 +1,1518 @@
+#!/usr/bin/env bash
+# nos-setup installs nos, a package manager for NixOS
+# Original by aaronYTDev.
+set -euo pipefail
+
+VERSION="3.2.0"
+
+# When invoked through sudo, put the user-facing link in the invoking user's
+# home rather than /root.
+if [[ ${EUID:-$(id -u)} -eq 0 && -n "${SUDO_USER:-}" ]]; then
+  USER_HOME="$(getent passwd "$SUDO_USER" 2>/dev/null | cut -d: -f6 || true)"
+  USER_HOME="${USER_HOME:-$HOME}"
+else
+  USER_HOME="$HOME"
+fi
+
+log()  { printf '%s\n' "$*"; }
+step() { printf '\n==> %s\n' "$*"; }
+
+NIXOS_ROOT="${NOS_NIXOS_ROOT:-/etc/nixos}"
+NIXOS_CFG="$NIXOS_ROOT/configuration.nix"
+NOS_DIR="$NIXOS_ROOT/nos"
+PKGS_FILE="$NOS_DIR/nos-packages.nix"
+UNFREE_FILE="$NOS_DIR/nos-unfree.nix"
+FLAKE_FILE="$NIXOS_ROOT/flake.nix"
+LOCK_FILE="$NIXOS_ROOT/flake.lock"
+
+sudorun() {
+  sudo "$@"
+}
+
+require_nixos() {
+  if [[ ! -r /etc/os-release ]] || ! grep -q '^ID=nixos' /etc/os-release; then
+    echo "error: this installer only runs on NixOS." >&2
+    exit 1
+  fi
+}
+
+# --- nix.conf tuning -------------------------------------------------------
+tune_nix_conf() {
+  local conf="$NIXOS_ROOT/nix.conf"
+  local tmp
+  tmp="$(mktemp)"
+
+  if [[ -f "$conf" ]]; then
+    cat "$conf" > "$tmp"
+  fi
+
+  local changed=0
+
+  ensure_line() {
+    local key="$1" val="$2" before after
+    before="$(grep -E "^[[:space:]]*${key}[[:space:]]*=" "$tmp" 2>/dev/null || true)"
+    if [[ -n "$before" ]]; then
+      sed -i "s#^[[:space:]]*${key}[[:space:]]*=.*#${key} = ${val}#" "$tmp"
+    else
+      echo "${key} = ${val}" >> "$tmp"
+    fi
+    after="$(grep -E "^[[:space:]]*${key}[[:space:]]*=" "$tmp" 2>/dev/null || true)"
+    [[ "$before" == "$after" ]] || changed=1
+  }
+
+  ensure_line "substituters" '"https://cache.nixos.org" "https://nix-community.cachix.org"'
+  ensure_line "trusted-public-keys" '"cache.nixos.org-1:6NCHdD59X431o0gWypbMrAURkbJ16Z9QFGspV4Shjg=" "nix-community.cachix.org-1:mB9FSh9qf2dCimDSvZn883DtGD2tjf3gLXXg1cw6Ado="'
+  ensure_line "max-jobs" "auto"
+  ensure_line "cores" "0"
+  ensure_line "keep-outputs" "false"
+  ensure_line "experimental-features" '"nix-command flakes"'
+
+  if (( changed )); then
+    sudorun install -o root -g root -m 644 "$tmp" "$conf"
+    echo "Tuned $conf (binary caches + flakes + parallel builds)."
+  fi
+  rm -f "$tmp"
+}
+
+# --- runtime source embedded into /usr/local/bin/nos ------------------------
+install_nos_script() {
+  local tmp
+  tmp="$(mktemp)"
+  cat > "$tmp" <<'__NOS_RUNTIME__'
+#!/usr/bin/env bash
+#
+# NOS Runtime: a package manager for NixOS
+# Uses flakes when available.
+set -euo pipefail
+
+VERSION="3.2.0"
+
+# --- paths ------------------------------------------------------------------
+NIXOS_ROOT="${NOS_NIXOS_ROOT:-/etc/nixos}"
+STATE_DIR="${NOS_STATE_DIR:-${HOME}/.config/nos}"
+PKG_DB="${STATE_DIR}/packages.list"
+CACHE_DIR="${STATE_DIR}/cache"
+PROFILE="${HOME}/.nix-profile"
+NOS_DIR="$NIXOS_ROOT/nos"
+PKGS_FILE="$NOS_DIR/nos-packages.nix"
+UNFREE_FILE="$NOS_DIR/nos-unfree.nix"
+FLAKE_FILE="$NIXOS_ROOT/flake.nix"
+LOCK_FILE="$NIXOS_ROOT/flake.lock"
+NIXOS_CFG="$NIXOS_ROOT/configuration.nix"
+
+# Only user-owned state dirs are created here. /etc/nixos/* is root-owned and
+# is created by the installer (nos-setup) via sudorun, never at runtime.
+mkdir -p "$STATE_DIR" "$CACHE_DIR" 2>/dev/null || true
+
+# --- colors -----------------------------------------------------------------
+if [[ -t 1 ]]; then
+  BOLD=$'\e[1m'; RED=$'\e[31m'; GREEN=$'\e[32m'; YELLOW=$'\e[33m'
+  BLUE=$'\e[34m'; MAGENTA=$'\e[35m'; CYAN=$'\e[36m'; RESET=$'\e[0m'
+else
+  BOLD=""; RED=""; GREEN=""; YELLOW=""; BLUE=""; MAGENTA=""; CYAN=""; RESET=""
+fi
+
+# --- helpers ----------------------------------------------------------------
+nnix() { command nix --extra-experimental-features 'nix-command flakes' "$@"; }
+
+# Package and flake-ref validation. Everything written to /etc/nixos or passed
+# to nix as an expression goes through these first.
+valid_pkg() { [[ "$1" =~ ^[A-Za-z0-9_][A-Za-z0-9_.+-]*$ ]]; }
+valid_ref() {
+  [[ -n "$1" ]] || return 1
+  [[ "$1" != *'"'* && "$1" != *'\'* && "$1" != *'$'* && "$1" != *'{'* && "$1" != *'}'* ]] || return 1
+  [[ "$1" =~ ^[A-Za-z0-9._:/?=\&%#+~@-]+$ ]]
+}
+nix_escape() {
+  local s="$1"
+  s="${s//\\/\\\\}"
+  s="${s//\"/\\\"}"
+  s="${s//\$\{/\\\$\{}"
+  printf '%s' "$s"
+}
+
+sudorun() {
+  sudo "$@"
+}
+
+strip_ansi() { sed -r 's/\x1B\[[0-9;]*[mK]//g'; }
+
+human() {
+  local b="$1"
+  if (( b >= 1073741824 )); then printf '%d.%d GB' $(( b / 1073741824 )) $(( (b % 1073741824) * 10 / 1073741824 ))
+  elif (( b >= 1048576 )); then printf '%d.%d MB' $(( b / 1048576 )) $(( (b % 1048576) * 10 / 1048576 ))
+  elif (( b >= 1024 )); then printf '%d.%d kB' $(( b / 1024 )) $(( (b % 1024) * 10 / 1024 ))
+  else printf '%d B' "$b"; fi
+}
+
+ASSUME_YES=0
+confirm() {
+  local prompt="${1:-Do you want to continue?}"
+  if (( ASSUME_YES )) || [[ ! -t 0 ]]; then return 0; fi
+  printf '%s [%sY%s/n%s] ' "$prompt" "$GREEN" "$RESET" "$RESET"
+  local ans
+  read -r ans || { echo; return 1; }
+  case "$ans" in ""|y*|Y*) return 0 ;; *) return 1 ;; esac
+}
+
+# --- nixpkgs resolution -----------------------------------------------------
+# NixOS no longer ships a root channel path on flake installs. Resolve the
+# package set once, from the most reliable source that exists on this machine.
+NIXPKGS_REF=""
+resolve_nixpkgs() {
+  [[ -n "$NIXPKGS_REF" ]] && return 0
+
+  if [[ -n "${NOS_NIXPKGS:-}" ]] && valid_ref "$NOS_NIXPKGS"; then
+    NIXPKGS_REF="$NOS_NIXPKGS"
+    return 0
+  fi
+
+  # Flake registry entry, present on any NixOS >= 22.05 with flakes enabled.
+  if nnix registry list 2>/dev/null | grep -qE '^global flake:nixpkgs '; then
+    NIXPKGS_REF="nixpkgs"
+    return 0
+  fi
+
+  local cand
+  for cand in \
+    /nix/var/nix/profiles/per-user/root/channels/nixos \
+    "$HOME/.nix-defexpr/channels/nixpkgs" \
+    /run/current-system/nixpkgs; do
+    if [[ -e "$cand" ]]; then
+      NIXPKGS_REF="$cand"
+      return 0
+    fi
+  done
+
+  # Last resort: pinned upstream. Always resolvable, may need a fetch.
+  NIXPKGS_REF="github:NixOS/nixpkgs/nixos-unstable"
+  return 0
+}
+
+# Emit a Nix expression evaluating to the package set.
+nixpkgs_set_expr() {
+  valid_ref "$NIXPKGS_REF" || return 1
+  case "$NIXPKGS_REF" in
+    /*) printf 'import %s {}' "$NIXPKGS_REF" ;;
+    *)  printf '(builtins.getFlake "%s").legacyPackages.${builtins.currentSystem}' "$NIXPKGS_REF" ;;
+  esac
+}
+
+# --- single-shot attribute query --------------------------------------------
+# Resolve many attrs in one nix eval. Prints "attr<TAB>version" or "attr<TAB>!".
+declare -A QVER=()
+QUERY_OK=0
+
+query_pkgs() {
+  local -a quoted=()
+  local n
+  for n in "$@"; do
+    if [[ "$n" =~ ^[A-Za-z0-9_][A-Za-z0-9_.+-]*$ ]]; then
+      quoted+=("\"$n\"")
+    fi
+  done
+  (( ${#quoted[@]} )) || return 0
+
+  resolve_nixpkgs
+  local setexpr expr
+  setexpr="$(nixpkgs_set_expr)"
+  expr="let pkgs = ${setexpr}; f = n: if builtins.hasAttr n pkgs then (pkgs.\${n}.version or \"-\") else \"!\"; in builtins.concatStringsSep \"\\n\" (map (n: n + \"\t\" + f n) [${quoted[*]}])"
+  nnix eval --raw --impure --expr "$expr" 2>/dev/null || true
+}
+
+fill_query() {
+  QVER=(); QUERY_OK=0
+  (( $# )) || { QUERY_OK=1; return 0; }
+  local qout n v
+  qout="$(query_pkgs "$@")" || true
+  while IFS=$'\t' read -r n v; do
+    [[ -n "$n" ]] || continue
+    QUERY_OK=1
+    [[ "$v" == "!" ]] || QVER[$n]="$v"
+  done <<<"$qout"
+}
+
+# Search attribute names only. Evaluating meta for every package is what makes
+# `nix search` slow; filtering the name list first is much cheaper.
+search_fast() {
+  local pat="$1"
+  resolve_nixpkgs || return 1
+  local setexpr expr
+  setexpr="$(nixpkgs_set_expr)" || return 1
+  expr="let pkgs = ${setexpr}; lib = pkgs.lib; pat = lib.toLower \"$(nix_escape "$pat")\"; f = n: let p = pkgs.\${n}; v = builtins.tryEval (p.version or \"\"); d = builtins.tryEval (p.meta.description or \"\"); in n + \"\t\" + (if v.success then v.value else \"\") + \"\t\" + (if d.success then d.value else \"\"); names = builtins.filter (n: lib.hasInfix pat (lib.toLower n)) (builtins.attrNames pkgs); in builtins.concatStringsSep \"\n\" (map f names)"
+  nnix eval --raw --impure --expr "$expr" 2>/dev/null
+}
+
+# --- package list state -----------------------------------------------------
+load_packages() {
+  PACKAGES=()
+  if [[ -f "$PKG_DB" ]]; then
+    local p
+    while IFS= read -r p; do
+      [[ -n "$p" ]] && valid_pkg "$p" && PACKAGES+=("$p")
+    done < <(grep -vE '^[[:space:]]*(#|$)' "$PKG_DB" || true)
+  fi
+  return 0
+}
+
+save_packages() {
+  local tmp p
+  tmp="$(mktemp)"
+  {
+    printf '# Managed by nos. One package per line.\n'
+    for p in "${PACKAGES[@]+"${PACKAGES[@]}"}"; do
+      valid_pkg "$p" && printf '%s\n' "$p"
+    done
+  } > "$tmp"
+  chmod 600 "$tmp"
+  mv -f "$tmp" "$PKG_DB"
+}
+
+regenerate_nix() {
+  local tmp
+  tmp="$(mktemp)"
+  {
+    printf "# Managed by 'nos'. Do not edit by hand.\n"
+    printf "# Use 'nos install' / 'nos remove' instead.\n"
+    printf '{ pkgs, ... }:\n{\n  environment.systemPackages = with pkgs; [\n'
+    local p
+    for p in "${PACKAGES[@]+"${PACKAGES[@]}"}"; do
+      valid_pkg "$p" && printf '    %s\n' "$p"
+    done
+    printf '  ];\n}\n'
+  } > "$tmp"
+  sudorun mkdir -p "$NOS_DIR"
+  sudorun install -o root -g root -m 644 "$tmp" "$PKGS_FILE"
+  rm -f "$tmp"
+}
+
+# --- nix profile helpers ----------------------------------------------------
+# Returns the index of a profile element by attribute name. Best effort:
+# only used as a fallback on Nix versions that reject removal by name.
+profile_index_for_attr() {
+  local attr="$1" out idx
+  out="$(nnix profile list 2>/dev/null)" || return 1
+
+  # Old table format: "<index>  <name>  <store-path>  <attr>  <version>"
+  idx="$(printf '%s\n' "$out" | awk -v a="$attr" '
+    $1 ~ /^[0-9]+$/ && ($2 == a || $4 == a) { print $1; exit }')"
+  if [[ -n "$idx" ]]; then printf '%s' "$idx"; return 0; fi
+
+  # New block format: Name/Flake attribute/Index blocks.
+  printf '%s\n' "$out" | awk -v a="$attr" '
+    /^Index:[[:space:]]/         { i = $2 }
+    /^Name:[[:space:]]/          { if ($2 == a) hit = 1 }
+    /^Flake attribute:[[:space:]]/ { if ($0 ~ ("[./]" a "$")) hit = 1 }
+    /^$/ { if (hit && i != "") { print i; exit } }
+    END  { if (hit && i != "") print i }'
+}
+
+profile_install_batch() {
+  local -a names=("$@")
+  (( ${#names[@]} )) || return 0
+  resolve_nixpkgs
+  if [[ "$NIXPKGS_REF" == /* ]]; then
+    nnix profile install --file "$NIXPKGS_REF" "${names[@]}"
+  else
+    local -a refs=()
+    local n
+    for n in "${names[@]}"; do refs+=("${NIXPKGS_REF}#${n}"); done
+    nnix profile install "${refs[@]}"
+  fi
+}
+
+profile_remove_many() {
+  local -a names=("$@")
+  (( ${#names[@]} )) || return 0
+  if nnix profile remove "${names[@]}" >/dev/null 2>&1; then
+    return 0
+  fi
+  # Fallback: descending indices so earlier removals don't shift later ones.
+  local -a idx=() sorted=()
+  local n i
+  for n in "${names[@]}"; do
+    i="$(profile_index_for_attr "$n")" || true
+    [[ -n "$i" ]] && idx+=("$i")
+  done
+  (( ${#idx[@]} )) || return 1
+  mapfile -t sorted < <(printf '%s\n' "${idx[@]}" | sort -rn)
+  for i in "${sorted[@]}"; do
+    nnix profile remove "$i" >/dev/null 2>&1 || true
+  done
+}
+
+# --- system rebuild ---------------------------------------------------------
+rebuild_system() {
+  echo "${BOLD}Rebuilding NixOS...${RESET}"
+  if [[ -f "$FLAKE_FILE" ]] && grep -q 'nixosConfigurations' "$FLAKE_FILE" 2>/dev/null; then
+    sudorun nixos-rebuild switch --flake "${NIXOS_ROOT}#my-nixos"
+  else
+    sudorun nixos-rebuild switch
+  fi
+}
+
+# --- prebuilt packages -----------------------------------------------------
+LOCAL_BIN="${HOME}/.local/bin"
+SCRIPTED_DIR="${STATE_DIR}/scripted"
+mkdir -p "$LOCAL_BIN" "$SCRIPTED_DIR" 2>/dev/null || true
+
+# Prebuilt registry: name | url | bin | vercmd | description
+# Downloads a release archive and installs the binary.
+declare -A SCRIPT_URL SCRIPT_BIN SCRIPT_VER SCRIPT_DESC
+
+register_scripted() {
+  local name="$1" url="$2" bin="$3" vercmd="$4" desc="$5"
+  SCRIPT_URL[$name]="$url"
+  SCRIPT_BIN[$name]="$bin"
+  SCRIPT_VER[$name]="$vercmd"
+  SCRIPT_DESC[$name]="$desc"
+}
+
+init_scripted() {
+  # Only entries with a published release asset belong here. Everything else
+  # resolves through nixpkgs. Prefer pinned version URLs; a few projects only
+  # publish a `latest` asset.
+
+  # Shell / prompt
+  register_scripted starship "https://github.com/starship/starship/releases/download/v1.22.1/starship-x86_64-unknown-linux-gnu.tar.gz" "starship" "starship --version" "The cross-shell prompt for astronauts."
+  register_scripted zoxide "https://github.com/ajeetdsouza/zoxide/releases/download/v0.11.0/zoxide-0.11.0-x86_64-unknown-linux-musl.tar.gz" "zoxide" "zoxide --version" "A smarter cd command."
+  register_scripted atuin "https://github.com/atuinsh/atuin/releases/download/v18.6.1/atuin-x86_64-unknown-linux-gnu.tar.gz" "atuin" "atuin --version" "Sync shell history."
+  register_scripted fzf "https://github.com/junegunn/fzf/releases/download/v0.75.0/fzf-0.75.0-linux_amd64.tar.gz" "fzf" "fzf --version" "A command-line fuzzy finder."
+
+  # File managers
+  register_scripted yazi "https://github.com/sxyazi/yazi/releases/download/v25.5.31/yazi-x86_64-unknown-linux-gnu.zip" "yazi" "yazi --version" "Terminal file manager."
+  register_scripted nnn "https://github.com/jarun/nnn/releases/download/v5.3/nnn-musl-static-5.3.x86_64.tar.gz" "nnn" "nnn -V" "The unorthodox terminal file manager."
+  register_scripted lf "https://github.com/gokcehan/lf/releases/download/r32/lf-linux-amd64.tar.gz" "lf" "lf -version" "Terminal file manager."
+  register_scripted broot "https://github.com/Canop/broot/releases/download/v1.62.0/broot_1.62.0.zip" "broot" "broot --version" "A new way to see and navigate directory trees."
+  register_scripted zellij "https://github.com/zellij-org/zellij/releases/download/v0.46.1/zellij-x86_64-unknown-linux-musl.tar.gz" "zellij" "zellij --version" "A terminal workspace."
+
+  # Search / text
+  register_scripted ripgrep "https://github.com/BurntSushi/ripgrep/releases/download/16.0.0/ripgrep-16.0.0-x86_64-unknown-linux-musl.tar.gz" "rg" "rg --version" "A line-oriented search tool."
+  register_scripted fd "https://github.com/sharkdp/fd/releases/download/v10.5.2/fd-v10.5.2-x86_64-unknown-linux-musl.tar.gz" "fd" "fd --version" "A simple, fast alternative to find."
+  register_scripted bat "https://github.com/sharkdp/bat/releases/download/v0.27.0/bat-v0.27.0-x86_64-unknown-linux-musl.tar.gz" "bat" "bat --version" "A cat(1) clone with syntax highlighting."
+  register_scripted eza "https://github.com/eza-community/eza/releases/download/v0.23.5/eza_x86_64-unknown-linux-gnu.tar.gz" "eza" "eza --version" "A modern replacement for ls."
+  register_scripted lsd "https://github.com/lsd-rs/lsd/releases/download/v1.2.0/lsd-v1.2.0-x86_64-unknown-linux-musl.tar.gz" "lsd" "lsd --version" "The next gen ls command."
+  register_scripted procs "https://github.com/dalance/procs/releases/download/v0.14.12/procs-v0.14.12-x86_64-linux.zip" "procs" "procs --version" "A modern replacement for ps."
+  register_scripted xh "https://github.com/ducaale/xh/releases/download/v0.26.3/xh-v0.26.3-x86_64-unknown-linux-musl.tar.gz" "xh" "xh --version" "Friendly curl alternative."
+  register_scripted dust "https://github.com/bootandy/dust/releases/download/v1.2.8/dust-v1.2.8-x86_64-unknown-linux-musl.tar.gz" "dust" "dust --version" "Intuitive du replacement."
+  register_scripted duf "https://github.com/muesli/duf/releases/download/v0.9.1/duf_0.9.1_linux_x86_64.tar.gz" "duf" "duf --version" "Disk usage/free utility."
+  register_scripted hyperfine "https://github.com/sharkdp/hyperfine/releases/download/v2.0.0/hyperfine-v2.0.0-x86_64-unknown-linux-musl.tar.gz" "hyperfine" "hyperfine --version" "Command-line benchmarking tool."
+
+  # System monitors
+  register_scripted bottom "https://github.com/ClementTsang/bottom/releases/download/0.15.0/bottom_x86_64-unknown-linux-musl.tar.gz" "btm" "btm --version" "Customizable process viewer."
+  register_scripted btop "https://github.com/aristocratos/btop/releases/download/v1.4.8/btop-x86_64-unknown-linux-musl.tar.gz" "btop" "btop --version" "Resource monitor."
+  register_scripted bandwhich "https://github.com/imsnif/bandwhich/releases/download/v0.23.1/bandwhich-v0.23.1-x86_64-unknown-linux-musl.tar.gz" "bandwhich" "bandwhich --version" "Terminal bandwidth utilization tool."
+  register_scripted fastfetch "https://github.com/fastfetch-cli/fastfetch/releases/latest/download/fastfetch-linux-amd64.tar.gz" "fastfetch" "fastfetch --version" "A neofetch-like system info tool."
+
+  # Editors
+  register_scripted neovim "https://github.com/neovim/neovim/releases/latest/download/nvim-linux-x86_64.tar.gz" "nvim" "nvim --version" "Hyperextensible Vim-based text editor."
+  register_scripted helix "https://github.com/helix-editor/helix/releases/download/25.07.1/helix-25.07.1-x86_64-linux.tar.xz" "hx" "hx --version" "Post-modern text editor."
+
+  # Dev tooling
+  register_scripted lazygit "https://github.com/jesseduffield/lazygit/releases/download/v0.67.0/lazygit_0.67.0_linux_x86_64.tar.gz" "lazygit" "lazygit --version" "Simple terminal UI for git."
+  register_scripted git-delta "https://github.com/dandavison/delta/releases/download/0.23.0/delta-0.23.0-x86_64-unknown-linux-musl.tar.gz" "delta" "delta --version" "A syntax-highlighting pager for git."
+  register_scripted rust-analyzer "https://github.com/rust-lang/rust-analyzer/releases/latest/download/rust-analyzer-x86_64-unknown-linux-gnu.gz" "rust-analyzer" "rust-analyzer --version" "Rust language server."
+  register_scripted stylua "https://github.com/JohnnyMorganz/StyLua/releases/download/v2.6.0/stylua-linux-x86_64-musl.zip" "stylua" "stylua --version" "A Lua code formatter."
+  register_scripted shfmt "https://github.com/mvdan/sh/releases/download/v3.15.0/shfmt_v3.15.0_linux_amd64" "shfmt" "shfmt --version" "A shell parser and formatter."
+  register_scripted shellcheck "https://github.com/koalaman/shellcheck/releases/download/v0.12.0/shellcheck-v0.12.0.linux.x86_64.tar.xz" "shellcheck" "shellcheck --version" "Shell script static analysis."
+  register_scripted deno "https://github.com/denoland/deno/releases/latest/download/deno-x86_64-unknown-linux-gnu.zip" "deno" "deno --version" "A secure JavaScript/TypeScript runtime."
+  register_scripted bun "https://github.com/oven-sh/bun/releases/latest/download/bun-linux-x64.zip" "bun" "bun --version" "Fast all-in-one JavaScript runtime."
+
+  # Language toolchains
+  register_scripted go "https://go.dev/dl/go1.23.0.linux-amd64.tar.gz" "go" "go version" "The Go programming language."
+  register_scripted rustup "https://static.rust-lang.org/rustup/dist/x86_64-unknown-linux-gnu/rustup-init" "rustup" "rustup --version" "The Rust toolchain installer."
+
+  # Docs / utils
+  register_scripted cheat "https://github.com/cheat/cheat/releases/latest/download/cheat-linux-amd64.gz" "cheat" "cheat --version" "Create and view interactive cheatsheets."
+}
+
+# Users type the binary name (nvim, rg, btm) as often as the package name
+# (neovim, ripgrep, bottom). Resolve either to the registered entry.
+scripted_canon() {
+  local n="$1" k
+  if [[ -n "${SCRIPT_URL[$n]:-}" ]]; then printf '%s' "$n"; return 0; fi
+  for k in "${!SCRIPT_BIN[@]}"; do
+    if [[ "${SCRIPT_BIN[$k]}" == "$n" ]]; then printf '%s' "$k"; return 0; fi
+  done
+  return 1
+}
+
+is_scripted() { scripted_canon "$1" >/dev/null 2>&1; }
+scripted_installed() { [[ -x "${LOCAL_BIN}/${SCRIPT_BIN[$1]}" ]]; }
+
+# Release downloads are limited to the hosts the registry actually uses, and
+# must be HTTPS. Redirects are followed by curl, so the final asset host is
+# covered by the same TLS check.
+safe_url() {
+  local url="$1" host
+  [[ "$url" == https://* ]] || return 1
+  host="${url#https://}"
+  host="${host%%/*}"
+  case "$host" in
+    github.com|go.dev|dl.google.com|static.rust-lang.org|*.githubusercontent.com)
+      return 0 ;;
+    *) return 1 ;;
+  esac
+}
+
+extract_archive() {
+  local archive="$1" dest="$2"
+  case "$archive" in
+    *.tar.gz|*.tgz) tar -xzf "$archive" -C "$dest" ;;
+    *.tar.bz2|*.tbz) tar -xjf "$archive" -C "$dest" ;;
+    *.tar.xz) tar -xJf "$archive" -C "$dest" ;;
+    *.tar.zst) tar -I zstd -xf "$archive" -C "$dest" 2>/dev/null || tar -xJf "$archive" -C "$dest" ;;
+    *.zip) unzip -qq "$archive" -d "$dest" ;;
+    *.gz) gunzip -c "$archive" > "$dest/$(basename "$archive" .gz)"; chmod +x "$dest/$(basename "$archive" .gz)" ;;
+    *)  # Raw release binary (rustup-init, shfmt_vX_linux_amd64): it already
+        # sits in $dest, so only make it executable.
+        chmod +x "$archive" ;;
+  esac
+}
+
+find_binary_in_extract() {
+  local dest="$1" target="$2"
+  find "$dest" -type f -name "$target" -executable 2>/dev/null | head -n1
+}
+
+is_elf() {
+  [[ -f "$1" ]] || return 1
+  [[ "$(od -An -tx1 -N4 "$1" 2>/dev/null | tr -d ' \n')" == "7f454c46" ]]
+}
+
+install_scripted_pkg() {
+  local name
+  name="$(scripted_canon "$1")" || name="$1"
+  local url="${SCRIPT_URL[$name]:-}" bin="${SCRIPT_BIN[$name]:-}"
+  if [[ -z "$url" ]]; then
+    echo "${RED}E:${RESET} no prebuilt entry for $1." >&2
+    return 1
+  fi
+  if ! safe_url "$url"; then
+    echo "${RED}E:${RESET} refusing non-HTTPS or untrusted download for $name." >&2
+    return 1
+  fi
+  if scripted_installed "$name"; then
+    echo "$name is already the newest version."
+    return 0
+  fi
+  echo "Fetching $name..."
+  local work
+  work="$(mktemp -d)"
+  # Keep the real filename: extract_archive dispatches on the extension, so a
+  # generic "pkg" name silently falls through to a plain copy.
+  local fname archive
+  fname="$(basename "${url%%\?*}")"
+  [[ -n "$fname" ]] || fname="pkg"
+  archive="$work/$fname"
+  if ! curl -fsSL --proto '=https' --tlsv1.2 --max-time 120 --retry 3 --max-filesize 209715200 "$url" -o "$archive"; then
+    echo "${RED}E:${RESET} failed to download $name from $url" >&2
+    rm -rf "$work"; return 1
+  fi
+  if ! extract_archive "$archive" "$work"; then
+    echo "${RED}E:${RESET} failed to extract $name archive." >&2
+    rm -rf "$work"; return 1
+  fi
+  # Release archives name the binary inconsistently (nvim, go/bin/go,
+  # rustup-init, shfmt_v3.15.0_linux_amd64), so fall through progressively:
+  # exact name, then prefix, then the only executable in the tree.
+  local found
+  found="$(find_binary_in_extract "$work" "$bin")"
+  if [[ -z "$found" ]]; then
+    found="$(find "$work" -type f -executable -name "$bin" 2>/dev/null | head -n1)"
+  fi
+  if [[ -z "$found" ]]; then
+    found="$(find "$work" -type f -executable -name "${bin}*" 2>/dev/null | head -n1)"
+  fi
+  if [[ -z "$found" ]]; then
+    found="$(find "$work" -type f -executable -not -name '*.sh' -not -name '*.py' 2>/dev/null | head -n1)"
+  fi
+  if [[ -z "$found" ]]; then
+    echo "${RED}E:${RESET} could not locate binary $bin in $name archive." >&2
+    rm -rf "$work"; return 1
+  fi
+  if ! is_elf "$found"; then
+    echo "${RED}E:${RESET} $name archive did not contain a native binary." >&2
+    rm -rf "$work"; return 1
+  fi
+  echo "Setting up $name ..."
+  install -m 755 "$found" "${LOCAL_BIN}/${bin}"
+  rm -rf "$work"
+  echo "${GREEN}${BOLD}Installed:${RESET} $name"
+}
+
+remove_scripted_pkg() {
+  local name
+  name="$(scripted_canon "$1")" || name="$1"
+  local bin="${SCRIPT_BIN[$name]:-}"
+  if ! scripted_installed "$name"; then
+    echo "${RED}E:${RESET} $name is not installed." >&2; return 1
+  fi
+  echo "Removing $name ..."
+  rm -f "${LOCAL_BIN}/${bin}"
+  echo "${GREEN}${BOLD}Removed:${RESET} $name"
+}
+
+scripted_version() {
+  local name
+  name="$(scripted_canon "$1")" || name="$1"
+  local v=""
+  if scripted_installed "$name"; then
+    # SCRIPT_VER is stored as a full command line ("fzf --version"); run the
+    # installed binary with only its arguments, never the command name again.
+    local -a argv=()
+    read -r -a argv <<<"${SCRIPT_VER[$name]}"
+    if (( ${#argv[@]} > 1 )); then
+      argv=("${argv[@]:1}")
+    else
+      argv=(--version)
+    fi
+    v="$("${LOCAL_BIN}/${SCRIPT_BIN[$name]}" "${argv[@]}" 2>/dev/null | head -n1 | tr -d '\r' || true)"
+  fi
+  printf '%s' "${v:-unknown}"
+}
+
+# --- commands ---------------------------------------------------------------
+
+cmd_install() {
+  if (( $# == 0 )); then echo "E: No packages given for installation." >&2; return 1; fi
+
+  local -a scripted=() rest=() arg
+  for arg in "$@"; do
+    if is_scripted "$arg"; then
+      scripted+=("$arg")
+    elif valid_pkg "$arg"; then
+      rest+=("$arg")
+    else
+      echo "${RED}E:${RESET} invalid package name: $arg" >&2
+      return 1
+    fi
+  done
+
+  # Prebuilt release installs (kept as an internal fast path). If a release
+  # asset is missing or moved upstream, fall back to nixpkgs.
+  local -a scripted_failed=()
+  if (( ${#scripted[@]} > 0 )); then
+    local name
+    for name in "${scripted[@]}"; do
+      install_scripted_pkg "$name" || scripted_failed+=("$name")
+    done
+    if (( ${#rest[@]} == 0 && ${#scripted_failed[@]} == 0 )); then return 0; fi
+    if (( ${#scripted_failed[@]} > 0 )); then
+      echo "${YELLOW}W:${RESET} prebuilt install unavailable for: ${scripted_failed[*]}, trying nixpkgs." >&2
+      rest+=("${scripted_failed[@]}")
+    fi
+    echo
+  fi
+  set -- "${rest[@]}"
+  if (( $# == 0 )); then return 0; fi
+
+  load_packages
+  local -A inlist=()
+  local p
+  for p in "${PACKAGES[@]+"${PACKAGES[@]}"}"; do inlist[$p]=1; done
+
+  fill_query "$@"
+
+  local -a new=() exists=() notfound=()
+  for arg in "$@"; do
+    if [[ -n "${inlist[$arg]:-}" ]]; then
+      exists+=("$arg")
+    elif (( QUERY_OK )) && [[ -z "${QVER[$arg]:-}" ]]; then
+      notfound+=("$arg")
+    else
+      # Query unavailable, or attr resolved without a version: try it anyway.
+      new+=("$arg")
+    fi
+  done
+
+  for p in "${exists[@]+"${exists[@]}"}"; do echo "$p is already the newest version."; done
+
+  if (( ${#notfound[@]} > 0 )); then
+    echo "${RED}E:${RESET} Unable to locate: ${notfound[*]}" >&2
+    resolve_nixpkgs
+    local pat
+    for pat in "${notfound[@]}"; do
+      cmd_search "$pat" >&2 || true
+    done
+    (( ${#new[@]} )) || return 1
+  fi
+
+  if (( ${#new[@]} == 0 )); then echo "Nothing to do."; return 0; fi
+
+  echo
+  echo "The following ${BOLD}NEW${RESET} packages will be installed:"
+  echo "  ${BLUE}${BOLD}${new[*]}${RESET}"
+  echo "0 upgraded, ${#new[@]} newly installed, 0 to remove and 0 not upgraded."
+  echo
+  confirm "Do you want to continue?" || { echo "Abort."; return 1; }
+
+  echo "Fetching ${BOLD}${new[*]}${RESET}..."
+  local out
+  if ! out="$(profile_install_batch "${new[@]}" 2>&1)"; then
+    if printf '%s' "$out" | grep -qi 'already installed'; then
+      :
+    else
+      echo "${RED}E:${RESET} failed to install ${new[*]}." >&2
+      printf '%s\n' "$out" | tail -n 15 | sed 's/^/  /' >&2
+      return 1
+    fi
+  fi
+
+  PACKAGES+=("${new[@]}")
+  save_packages
+  regenerate_nix
+
+  for p in "${new[@]}"; do
+    echo "Setting up ${p}${QVER[$p]:+ (${QVER[$p]})} ..."
+  done
+  echo
+  echo "${GREEN}${BOLD}Installed:${RESET} ${new[*]}"
+}
+
+cmd_remove() {
+  if (( $# == 0 )); then echo "E: No packages given for removal." >&2; return 1; fi
+  local -a scripted=() rest=() arg
+  for arg in "$@"; do
+    if is_scripted "$arg"; then
+      scripted+=("$arg")
+    elif valid_pkg "$arg"; then
+      rest+=("$arg")
+    else
+      echo "${RED}E:${RESET} invalid package name: $arg" >&2
+      return 1
+    fi
+  done
+  local scripted_rc=0
+  if (( ${#scripted[@]} > 0 )); then
+    local name
+    for name in "${scripted[@]}"; do remove_scripted_pkg "$name" || scripted_rc=1; done
+    if (( ${#rest[@]} == 0 )); then return "$scripted_rc"; fi
+    echo
+  fi
+  set -- "${rest[@]}"
+  if (( $# == 0 )); then return 0; fi
+
+  load_packages
+  local -A inlist=() gone_set=()
+  local p
+  for p in "${PACKAGES[@]+"${PACKAGES[@]}"}"; do inlist[$p]=1; done
+  local -a gone=() missing=()
+  for p in "$@"; do
+    if [[ -n "${inlist[$p]:-}" ]]; then gone+=("$p"); gone_set[$p]=1; else missing+=("$p"); fi
+  done
+  for p in "${missing[@]+"${missing[@]}"}"; do echo "${RED}E:${RESET} $p is not installed." >&2; done
+  if (( ${#gone[@]} == 0 )); then
+    if (( ${#missing[@]} )); then return 1; fi
+    echo "Nothing to do."; return 0
+  fi
+
+  echo
+  echo "The following packages will be ${BOLD}${RED}REMOVED${RESET}:"
+  echo "  ${BLUE}${BOLD}${gone[*]}${RESET}"
+  echo
+  confirm "Do you want to continue?" || { echo "Abort."; return 1; }
+
+  for p in "${gone[@]}"; do echo "Removing $p ..."; done
+
+  # Profile first: if nix refuses, the package list must keep matching reality.
+  if ! profile_remove_many "${gone[@]}"; then
+    echo "${RED}E:${RESET} could not remove ${gone[*]} from the nix profile." >&2
+    echo "   Package list left unchanged so 'nos list' still matches the profile." >&2
+    return 1
+  fi
+
+  local -a kept=()
+  for p in "${PACKAGES[@]+"${PACKAGES[@]}"}"; do
+    if [[ -z "${gone_set[$p]:-}" ]]; then kept+=("$p"); fi
+  done
+  PACKAGES=("${kept[@]+"${kept[@]}"}")
+  save_packages
+  regenerate_nix
+
+  echo
+  echo "${GREEN}${BOLD}Removed:${RESET} ${gone[*]}"
+}
+
+cmd_purge() { cmd_remove "$@"; }
+
+cmd_update() {
+  if [[ -f "$FLAKE_FILE" ]]; then
+    echo "${BOLD}Updating flake inputs...${RESET}"
+    sudorun nix --extra-experimental-features 'nix-command flakes' flake update --flake "$NIXOS_ROOT"
+  else
+    echo "${BOLD}Updating NixOS channel...${RESET}"
+    sudorun nix-channel --update nixos 2>&1 | grep -v '^unpacking' || true
+  fi
+  echo "${GREEN}Package lists are up to date.${RESET}"
+}
+
+cmd_upgrade() {
+  echo "${BOLD}Upgrading user profile...${RESET}"
+  nnix profile upgrade --all 2>/dev/null || nnix profile upgrade
+  echo "${GREEN}User profile upgraded.${RESET}"
+}
+
+cmd_autoremove() {
+  echo "${BOLD}Garbage collecting Nix store...${RESET}"
+  sudorun nix-collect-garbage -d
+  echo "${GREEN}Store cleaned.${RESET}"
+}
+
+cmd_search() {
+  local pat="${1:-}"
+  if [[ -z "$pat" ]]; then echo "E: Search pattern required." >&2; return 1; fi
+  resolve_nixpkgs
+  echo "${BOLD}Searching${RESET} for '$pat'..."
+
+  # Name-first search: one eval, no per-package meta pass.
+  local out
+  if out="$(search_fast "$pat")"; then
+    if [[ -z "$out" ]]; then
+      echo "No packages found."
+      return 0
+    fi
+    printf '%s\n' "$out" | awk -F'\t' '
+      NF {
+        n = $1; v = $2; d = $3
+        sub(/^.*\./, "", n)
+        line = "nixpkgs/" n
+        if (v != "") line = line " " v
+        if (d != "") line = line "  " d
+        print line
+      }' | sort -u | head -n 100
+    return 0
+  fi
+
+  # Fallback: nix search for older nix or unusual nixpkgs refs.
+  NO_COLOR=1 nnix search "$NIXPKGS_REF" "$pat" 2>/dev/null | grep -v '^evaluating' | strip_ansi || true
+}
+
+cmd_list() {
+  load_packages
+  echo "${BOLD}Installed packages:${RESET}"
+  fill_query "${PACKAGES[@]+"${PACKAGES[@]}"}"
+  local -a lines=() p s
+  for p in "${PACKAGES[@]+"${PACKAGES[@]}"}"; do
+    lines+=("$(printf '  %s/now %s amd64 [%sinstalled%s]' "$p" "${QVER[$p]:-<unknown>}" "$BLUE" "$RESET")")
+  done
+  for s in "${!SCRIPT_URL[@]}"; do
+    if scripted_installed "$s"; then
+      lines+=("$(printf '  %s/now %s amd64 [%sinstalled%s]' "$s" "$(scripted_version "$s")" "$BLUE" "$RESET")")
+    fi
+  done
+  if (( ${#lines[@]} )); then printf '%s\n' "${lines[@]}" | sort; fi
+  echo
+}
+
+cmd_show() {
+  local p="${1:-}"
+  if [[ -z "$p" ]]; then echo "E: Package name required." >&2; return 1; fi
+  if is_scripted "$p"; then
+    local canon
+    canon="$(scripted_canon "$p")" || canon="$p"
+    echo "Package: $p"
+    echo "Version: $(scripted_version "$canon")"
+    echo "Section: nixpkgs"
+    echo "Architecture: amd64"
+    echo "Description: ${SCRIPT_DESC[$canon]:-<no description>}"
+    return 0
+  fi
+  if [[ ! "$p" =~ ^[A-Za-z0-9_][A-Za-z0-9_.+-]*$ ]]; then echo "E: Unable to locate package $p" >&2; return 1; fi
+  resolve_nixpkgs
+  local setexpr raw
+  setexpr="$(nixpkgs_set_expr)"
+  raw="$(nnix eval --raw --impure --expr \
+    "let pkgs = ${setexpr}; r = builtins.tryEval (let pkg = pkgs.${p} or null; in if pkg == null then \"\" else (pkg.version or \"\") + \"\\t\" + (pkg.meta.description or \"\") + \"\\t\" + (pkg.meta.homepage or \"\")); in if r.success then r.value else \"\"" \
+    2>/dev/null || true)"
+  local ver desc home
+  IFS=$'\t' read -r ver desc home <<<"$raw"
+  if [[ -z "$ver" && -z "$desc" ]]; then echo "E: Unable to locate package $p" >&2; return 1; fi
+  echo "Package: $p"
+  echo "Version: ${ver:-<unknown>}"
+  echo "Section: nixpkgs"
+  echo "Architecture: amd64"
+  [[ -n "$home" ]] && echo "Homepage: $home"
+  echo "Description: ${desc:-<no description>}"
+}
+
+cmd_cache() {
+  local mode="${1:-status}"
+  case "$mode" in
+    status)
+      echo "${BOLD}Nix store:${RESET}"
+      du -sh /nix/store 2>/dev/null || true
+      echo "${BOLD}Substituters:${RESET}"
+      grep -h substituters "$NIXOS_ROOT/nix.conf" 2>/dev/null || echo "none"
+      ;;
+    enable)
+      tune_nix_conf_runtime
+      echo "${GREEN}Binary cache enabled.${RESET}"
+      ;;
+    clean)
+      sudorun nix-collect-garbage -d
+      echo "${GREEN}Cache cleaned.${RESET}"
+      ;;
+    *) echo "Usage: nos cache {status|enable|clean}" >&2; return 1 ;;
+  esac
+}
+
+tune_nix_conf_runtime() {
+  local conf="$NIXOS_ROOT/nix.conf"
+  if [[ ! -w "$conf" ]] && ! sudo -n true 2>/dev/null; then
+    echo "${YELLOW}W:${RESET} cannot write $conf without sudo; run 'nos cache enable' interactively." >&2
+    return 0
+  fi
+
+  local tmp
+  tmp="$(mktemp)"
+  if [[ -f "$conf" ]]; then cat "$conf" > "$tmp"; fi
+
+  local changed=0
+  if ! grep -q 'cache.nixos.org' "$tmp" 2>/dev/null; then
+    {
+      echo 'substituters = "https://cache.nixos.org" "https://nix-community.cachix.org"'
+      echo 'trusted-public-keys = "cache.nixos.org-1:6NCHdD59X431o0gWypbMrAURkbJ16Z9QFGspV4Shjg=" "nix-community.cachix.org-1:mB9FSh9qf2dCimDSvZn883DtGD2tjf3gLXXg1cw6Ado="'
+      echo 'max-jobs = auto'
+      echo 'cores = 0'
+      echo 'keep-outputs = false'
+      echo 'experimental-features = "nix-command flakes"'
+    } >> "$tmp"
+    changed=1
+  fi
+
+  if (( changed )); then
+    sudorun install -o root -g root -m 644 "$tmp" "$conf"
+  fi
+  rm -f "$tmp"
+}
+
+cmd_gc() {
+  echo "${BOLD}Running nix-collect-garbage -d${RESET}"
+  sudorun nix-collect-garbage -d
+  echo "${GREEN}Done.${RESET}"
+}
+
+cmd_rollback() {
+  echo "${BOLD}Rolling back NixOS generation${RESET}"
+  sudorun nixos-rebuild switch --rollback
+  echo "${GREEN}Rolled back.${RESET}"
+}
+
+# --- managed modules --------------------------------------------------------
+# The flake references these; create them before anything points at them.
+ensure_managed_files() {
+  if [[ ! -f "$PKGS_FILE" ]]; then
+    local -a names=()
+    if [[ -f "$NIXOS_CFG" ]]; then
+      mapfile -t names < <(awk '
+        /environment\.systemPackages[[:space:]]*=/ { grab = 1 }
+        grab { buf = buf " " $0 }
+        grab && /\]/ { grab = 0; done = 1 }
+        done {
+          sub(/^[^[]*\[/, "", buf)
+          sub(/\].*$/, "", buf)
+          sub(/#.*/, "", buf)
+          n = split(buf, a, /[[:space:]]+/)
+          for (i = 1; i <= n; i++) if (a[i] != "") print a[i]
+          exit
+        }
+      ' "$NIXOS_CFG")
+    fi
+    local tmp
+    tmp="$(mktemp)"
+    {
+      printf "# Managed by 'nos'. Do not edit by hand.\n"
+      printf "# Use 'nos install' / 'nos remove' instead.\n"
+      printf '{ pkgs, ... }:\n{\n  environment.systemPackages = with pkgs; [\n'
+      if (( ${#names[@]} )); then printf '    %s\n' "${names[@]}"; fi
+      printf '  ];\n}\n'
+    } > "$tmp"
+    sudorun mkdir -p "$NOS_DIR"
+    sudorun install -o root -g root -m 644 "$tmp" "$PKGS_FILE"
+    rm -f "$tmp"
+    echo "Created $PKGS_FILE."
+  fi
+
+  if [[ ! -f "$UNFREE_FILE" ]]; then
+    local tmp
+    tmp="$(mktemp)"
+    printf "# Managed by 'nos'.\n{ pkgs, lib, ... }:\n{\n  nixpkgs.config.allowUnfree = false;\n}\n" > "$tmp"
+    sudorun mkdir -p "$NOS_DIR"
+    sudorun install -o root -g root -m 644 "$tmp" "$UNFREE_FILE"
+    rm -f "$tmp"
+    echo "Created $UNFREE_FILE."
+  fi
+  return 0
+}
+
+# --- flake scaffolding ------------------------------------------------------
+ensure_flake() {
+  if [[ -f "$FLAKE_FILE" ]]; then
+    echo "$FLAKE_FILE already exists."
+    return 0
+  fi
+
+  local sys
+  case "$(uname -m)" in
+    x86_64) sys="x86_64-linux" ;;
+    aarch64|arm64) sys="aarch64-linux" ;;
+    *) sys="x86_64-linux" ;;
+  esac
+
+  # Follow whatever nixpkgs nos itself resolves, so the flake and the CLI
+  # never disagree about which tree packages come from.
+  local pin="github:NixOS/nixpkgs/nixos-unstable"
+  if [[ -n "${NOS_NIXPKGS:-}" ]] && valid_ref "$NOS_NIXPKGS"; then
+    pin="$NOS_NIXPKGS"
+  elif command -v nix >/dev/null 2>&1; then
+    local reg
+    reg="$(nix registry list 2>/dev/null | awk '$1=="global" && $2=="flake:nixpkgs" {print $3; exit}')"
+    [[ -n "$reg" ]] && valid_ref "$reg" && pin="$reg"
+  fi
+  [[ "$pin" == /* ]] && pin="github:NixOS/nixpkgs/nixos-unstable"
+
+  local tmp
+  tmp="$(mktemp)"
+  cat > "$tmp" <<EOF
+{
+  description = "nos-managed NixOS configuration";
+
+  inputs.nixpkgs.url = "${pin}";
+
+  outputs = { self, nixpkgs, ... }@inputs: {
+    nixosConfigurations.my-nixos = nixpkgs.lib.nixosSystem {
+      system = "${sys}";
+      specialArgs = { inherit inputs; };
+      modules = [
+        ./configuration.nix
+        ./nos/nos-packages.nix
+        ./nos/nos-unfree.nix
+      ];
+    };
+  };
+}
+EOF
+  if ! sudorun install -o root -g root -m 644 "$tmp" "$FLAKE_FILE"; then
+    rm -f "$tmp"
+    echo "${RED}E:${RESET} could not write $FLAKE_FILE." >&2
+    return 1
+  fi
+  rm -f "$tmp"
+  echo "Created $FLAKE_FILE."
+}
+
+ensure_config_wired() {
+  local cfg="$NIXOS_CFG"
+  [[ -f "$cfg" ]] || { echo "${RED}E:${RESET} $cfg not found." >&2; return 1; }
+
+  local need_import=0 need_path=0
+  grep -q 'nos/nos-packages.nix' "$cfg" 2>/dev/null || need_import=1
+  grep -q 'environment.localBinInPath' "$cfg" 2>/dev/null || need_path=1
+  if (( need_import || need_path )); then
+    local bak="${cfg}.nos-backup-$(date +%s)"
+    sudorun cp "$cfg" "$bak"
+    echo "Backed up $(basename "$cfg") to $bak"
+  fi
+
+  if (( need_import )); then
+    local tmp
+    tmp="$(mktemp)"
+    awk '
+      { n++; L[n] = $0 }
+      END {
+        ins = 0; last = 0
+        for (i = 1; i <= n; i++) {
+          if (!ins && L[i] ~ /^[[:space:]]*imports[[:space:]]*=/) ins = i
+          if (L[i] ~ /^[[:space:]]*\}[[:space:]]*$/) last = i
+        }
+        # An existing imports list may be open (append a line), complete on
+        # one line (splice into it), or absent (add the attribute).
+        mode = "new"
+        if (ins) {
+          if (L[ins] ~ /\[/ && L[ins] ~ /\][[:space:]]*;/) mode = "inline"
+          else if (L[ins] ~ /\[[[:space:]]*$/) mode = "open"
+        }
+        for (i = 1; i <= n; i++) {
+          if (i == ins && mode == "inline") {
+            line = L[i]
+            sub(/\][[:space:]]*;/, "  ./nos/nos-packages.nix ];", line)
+            print line
+            continue
+          }
+          if (i == last && mode == "new") print "  imports = [ ./nos/nos-packages.nix ];"
+          print L[i]
+          if (i == ins && mode == "open") print "    ./nos/nos-packages.nix"
+        }
+        if (last == 0 && mode == "new") print "  imports = [ ./nos/nos-packages.nix ];"
+      }
+    ' "$cfg" > "$tmp"
+    sudorun install -o root -g root -m 644 "$tmp" "$cfg"
+    rm -f "$tmp"
+    echo "Added ./nos/nos-packages.nix import to $cfg."
+  fi
+
+  if (( need_path )); then
+    local tmp
+    tmp="$(mktemp)"
+    awk '
+      { n++; L[n] = $0 }
+      END {
+        last = 0
+        for (i = 1; i <= n; i++) if (L[i] ~ /^[[:space:]]*\}[[:space:]]*$/) last = i
+        for (i = 1; i <= n; i++) {
+          if (i == last) {
+            print "  # Managed by nos"
+            print "  environment.localBinInPath = true;"
+          }
+          print L[i]
+        }
+      }
+    ' "$cfg" > "$tmp"
+    sudorun install -o root -g root -m 644 "$tmp" "$cfg"
+    rm -f "$tmp"
+    echo "Added environment.localBinInPath to $cfg."
+  fi
+}
+
+cmd_flake() {
+  local mode="${1:-status}"
+  case "$mode" in
+    status)
+      if [[ -f "$FLAKE_FILE" ]]; then
+        echo "${GREEN}Flake enabled:${RESET} $FLAKE_FILE"
+      else
+        echo "${RED}Flake not enabled.${RESET} Run 'nos flake enable'."
+      fi
+      ;;
+    enable)
+      if [[ ! -f "$NIXOS_CFG" ]]; then
+        echo "${RED}E:${RESET} $NIXOS_CFG not found, nothing to wire." >&2
+        echo "   A flake needs an existing configuration.nix." >&2
+        return 1
+      fi
+      ensure_managed_files || return 1
+      ensure_flake || return 1
+      ensure_config_wired || return 1
+      echo "${GREEN}Flakes enabled.${RESET}"
+      echo "Rebuild with: sudo nixos-rebuild switch --flake ${NIXOS_ROOT}#my-nixos"
+      ;;
+    *)
+      echo "Usage: nos flake {status|enable}" >&2; return 1 ;;
+  esac
+}
+
+# --- doctor -----------------------------------------------------------------
+cmd_doctor() {
+  local ok=0
+  echo "${BOLD}nos doctor${RESET}"
+
+  if command -v nix >/dev/null 2>&1; then
+    echo "  nix:        ${GREEN}ok${RESET} ($(nix --version 2>/dev/null | head -n1))"
+  else
+    echo "  nix:        ${RED}missing${RESET}"; ok=1
+  fi
+
+  resolve_nixpkgs
+  if [[ "$NIXPKGS_REF" == /* ]]; then
+    if [[ -e "$NIXPKGS_REF" ]]; then echo "  nixpkgs:    ${GREEN}ok${RESET} ($NIXPKGS_REF)"
+    else echo "  nixpkgs:    ${RED}missing path${RESET} ($NIXPKGS_REF)"; ok=1; fi
+  else
+    echo "  nixpkgs:    ${GREEN}ok${RESET} ($NIXPKGS_REF)"
+  fi
+
+  if nnix profile list >/dev/null 2>&1; then
+    echo "  profile:    ${GREEN}ok${RESET} ($PROFILE)"
+  else
+    echo "  profile:    ${RED}unreadable${RESET} ($PROFILE)"; ok=1
+  fi
+
+  if [[ -f "$NIXOS_ROOT/nix.conf" ]] && grep -q 'cache.nixos.org' "$NIXOS_ROOT/nix.conf" 2>/dev/null; then
+    echo "  binary cache: ${GREEN}ok${RESET}"
+  else
+    echo "  binary cache: ${YELLOW}not configured${RESET}, run 'nos cache enable'"
+  fi
+
+  if [[ -f "$PKGS_FILE" ]]; then
+    echo "  config:     ${GREEN}ok${RESET} ($PKGS_FILE)"
+  else
+    echo "  config:     ${YELLOW}missing${RESET} ($PKGS_FILE), re-run nos-setup"
+  fi
+
+  (( ok )) && return 1 || return 0
+}
+
+# --- export / import (.nos archives) ----------------------------------------
+cmd_export() {
+  local out="${1:-${HOME}/nos-backup-$(date +%Y%m%d-%H%M%S).nos}"
+  [[ "$out" == *.nos ]] || out="${out}.nos"
+  case "$out" in /*) ;; *) out="${PWD}/${out}" ;; esac
+  [[ -e "$out" ]] && { echo "${RED}E:${RESET} ${out} already exists." >&2; return 1; }
+
+  if ! command -v zip >/dev/null 2>&1; then
+    echo "${BOLD}Installing zip...${RESET}"
+    profile_install_batch zip >/dev/null 2>&1 || {
+      echo "${RED}E:${RESET} zip is required to export." >&2; return 1; }
+  fi
+
+  local mdir
+  mdir="$(mktemp -d)"
+  {
+    echo "nos archive v${VERSION}"
+    echo "created: $(date '+%Y-%m-%d %H:%M:%S %Z')"
+    echo "host: $(uname -n)"
+    echo "user: $(id -un)"
+  } > "${mdir}/manifest.txt"
+  zip -qj "$out" "${mdir}/manifest.txt"
+
+  local stage
+  stage="$(mktemp -d "${out%/*}/.nos-stage-XXXXXX")"
+  mkdir "$stage/home"
+  local -a dots=()
+  mapfile -t dots < <(find "$HOME" -mindepth 1 -maxdepth 1 -name '.*' ! -name '.cache' -printf '%f\n' 2>/dev/null || true)
+  local d
+  for d in "${dots[@]+"${dots[@]}"}"; do cp -a "$HOME/$d" "$stage/home/" 2>/dev/null || true; done
+  # Never put credentials or browser profiles in a backup archive.
+  rm -rf "$stage/home/.cache" "$stage/home/.local/share/Trash" 2>/dev/null || true
+  rm -rf "$stage/home/.ssh" "$stage/home/.gnupg" "$stage/home/.password-store" \
+         "$stage/home/.netrc" "$stage/home/.git-credentials" "$stage/home/.docker" \
+         "$stage/home/.kube" "$stage/home/.aws" "$stage/home/.azure" \
+         "$stage/home/.config/gh" "$stage/home/.config/nos" \
+         "$stage/home/.local/share/keyrings" "$stage/home/.mozilla" \
+         "$stage/home/.config/google-chrome" "$stage/home/.config/chromium" \
+         "$stage/home/.config/BraveSoftware" 2>/dev/null || true
+  find "$stage/home" -type f \( -name '*.nos' -o -name '*.key' -o -name 'id_rsa*' \) -delete 2>/dev/null || true
+  ( cd "$stage" && zip -qry "$out" home )
+  rm -rf "$stage"
+
+  if [[ -d "$NIXOS_ROOT" ]]; then
+    if ! ( cd "${NIXOS_ROOT%/*}" && sudorun zip -qry "$out" "${NIXOS_ROOT##*/}" ); then
+      echo "${YELLOW}W:${RESET} $NIXOS_ROOT could not be archived." >&2
+    fi
+  fi
+  sudorun chown "$(id -u):$(id -g)" "$out" 2>/dev/null || true
+  rm -rf "$mdir"
+  if ! unzip -tqq "$out" >/dev/null 2>&1; then
+    echo "${RED}E:${RESET} archive verification failed." >&2; rm -f "$out"; return 1
+  fi
+  local size; size="$(stat -c %s "$out" 2>/dev/null || printf 0)"
+  echo "${GREEN}${BOLD}Exported:${RESET} ${out} ($(human "$size"))"
+}
+
+cmd_import() {
+  local src="${1:-}"
+  [[ -z "$src" ]] && { echo "E: usage: nos import <backup.nos>" >&2; return 1; }
+  [[ -f "$src" ]] || { echo "${RED}E:${RESET} file not found: $src" >&2; return 1; }
+
+  if ! command -v unzip >/dev/null 2>&1; then
+    profile_install_batch unzip >/dev/null 2>&1 || {
+      echo "${RED}E:${RESET} unzip is required to import." >&2; return 1; }
+  fi
+
+  src="$(readlink -f "$src")"
+  unzip -tqq "$src" >/dev/null 2>&1 || { echo "${RED}E:${RESET} not a valid .nos archive." >&2; return 1; }
+  if unzip -Z1 "$src" | grep -qE '(^/|(^|/)\.\./)'; then
+    echo "${RED}E:${RESET} archive contains unsafe paths." >&2
+    return 1
+  fi
+  local work; work="$(mktemp -d)"
+  unzip -qq "$src" -d "$work"
+  [[ -d "$work/home" ]] || { echo "${RED}E:${RESET} invalid nos archive." >&2; rm -rf "$work"; return 1; }
+  [[ -f "$work/manifest.txt" ]] && { echo; sed 's/^/  | /' "$work/manifest.txt"; echo; }
+  confirm "Restore dotfiles + nixos config?" || { echo "Abort."; rm -rf "$work"; return 1; }
+  local backup="${HOME}/.nos-import-backup-$(date +%s)"
+  mkdir -p "$backup"
+  local d
+  while IFS= read -r d; do
+    [[ -e "$HOME/$d" ]] && cp -a "$HOME/$d" "$backup/" 2>/dev/null || true
+  done < <(find "$work/home" -mindepth 1 -maxdepth 1 -printf '%f\n' 2>/dev/null || true)
+  cp -a "$work/home/." "$HOME/"
+  echo "Previous dotfiles saved to $backup"
+  if [[ -d "$NIXOS_ROOT" ]]; then
+    sudorun cp -a "$NIXOS_ROOT" "${NIXOS_ROOT}.pre-import-$(date +%s)"
+  fi
+  if [[ -d "$work/nixos" ]]; then
+    sudorun cp -a "$work/nixos/." "$NIXOS_ROOT/"
+  fi
+  rm -rf "$work"
+  echo "${GREEN}${BOLD}Restored.${RESET}"
+}
+
+# --- unfree -----------------------------------------------------------------
+current_unfree() {
+  if [[ -f "$UNFREE_FILE" ]] && grep -q 'allowUnfree = true' "$UNFREE_FILE"; then echo "on"
+  elif [[ -f "$UNFREE_FILE" ]] && grep -q 'allowUnfree = false' "$UNFREE_FILE"; then echo "off"
+  elif grep -q 'allowUnfree = true' "$NIXOS_CFG" 2>/dev/null; then echo "on"
+  else echo "off"; fi
+}
+
+write_unfree() {
+  local mode="$1" val tmp
+  case "$mode" in
+    on)  val=true ;;
+    off) val=false ;;
+    *)   echo "${RED}E:${RESET} unfree expects on or off." >&2; return 1 ;;
+  esac
+  tmp="$(mktemp)"
+  {
+    printf "# Managed by 'nos'.\n"
+    printf '{ pkgs, lib, ... }:\n{\n  nixpkgs.config.allowUnfree = %s;\n}\n' "$val"
+  } > "$tmp"
+  sudorun mkdir -p "$NOS_DIR"
+  sudorun install -o root -g root -m 644 "$tmp" "$UNFREE_FILE"
+  rm -f "$tmp"
+}
+
+cmd_unfree() {
+  local mode="${1:-status}"
+  case "$mode" in
+    status) [[ "$(current_unfree)" == "on" ]] && echo "Unfree: enabled" || echo "Unfree: disabled" ;;
+    on|off)
+      if [[ "$(current_unfree)" == "$mode" ]]; then echo "Unfree already $mode."; return 0; fi
+      echo "Setting unfree=$mode..."
+      write_unfree "$mode"
+      echo "${GREEN}Unfree set to $mode.${RESET} Rebuild to apply: nos rebuild"
+      ;;
+    *) echo "Usage: nos unfree {on|off|status}" >&2; return 1 ;;
+  esac
+}
+
+cmd_help() {
+  cat <<EOF
+nos ${VERSION} - NixOS package manager
+
+Usage: nos [options] <command> [packages...]
+
+Commands:
+  install <pkg>...    Install one or more packages.
+  remove <pkg>...     Remove one or more packages.
+  purge <pkg>...      Alias for remove.
+  update              Refresh package metadata.
+  upgrade             Upgrade installed user packages.
+  autoremove          Clean unused store data.
+  search <pattern>    Search for packages.
+  list                List installed packages.
+  show <pkg>          Show details for a package.
+  cache {status|enable|clean}  Manage binary caches.
+  gc                  Garbage collect store.
+  rollback            Roll back the last NixOS generation.
+  rebuild             Rebuild the NixOS system.
+  flake {status|enable}  Enable or inspect Nix flakes configuration.
+  unfree {on|off|status} Toggle unfree software.
+  doctor              Diagnose the install environment.
+  export [file]       Export dotfiles and /etc/nixos to a .nos archive.
+  import <file.nos>   Restore from a .nos archive.
+
+Options:
+  -y, --yes           Assume yes for prompts.
+  -h, --help          Show this help.
+  -v, --version       Show version.
+EOF
+}
+
+cmd_version() { echo "nos ${VERSION}"; }
+
+# --- entry ------------------------------------------------------------------
+main() {
+  local -a args=()
+  local a
+  for a in "$@"; do
+    case "$a" in
+      -y|--yes) ASSUME_YES=1 ;;
+      *) args+=("$a") ;;
+    esac
+  done
+  set -- "${args[@]+"${args[@]}"}"
+
+  init_scripted
+  local cmd="${1:-help}"
+  case "$cmd" in
+    install|i) shift; cmd_install "$@" ;;
+    remove|r|purge|uninstall) shift; cmd_remove "$@" ;;
+    update|up) shift; cmd_update "$@" ;;
+    upgrade|full-upgrade|dist-upgrade) shift; cmd_upgrade "$@" ;;
+    autoremove) shift; cmd_autoremove "$@" ;;
+    search|s) shift; cmd_search "$@" ;;
+    list|l) shift; cmd_list "$@" ;;
+    show|info) shift; cmd_show "$@" ;;
+    cache) shift; cmd_cache "$@" ;;
+    gc) cmd_gc ;;
+    rollback) cmd_rollback ;;
+    rebuild) rebuild_system ;;
+    flake) shift; cmd_flake "$@" ;;
+    unfree|nf) shift; cmd_unfree "$@" ;;
+    doctor|check) shift; cmd_doctor "$@" ;;
+    export|ex) shift; cmd_export "$@" ;;
+    import|im|restore) shift; cmd_import "$@" ;;
+    help|--help|-h) cmd_help ;;
+    version|--version|-v) cmd_version ;;
+    *)
+      echo "nos: invalid option -- '${cmd}'" >&2
+      echo "Try 'nos help'." >&2; return 1 ;;
+  esac
+}
+
+main "$@"
+__NOS_RUNTIME__
+  sudorun mkdir -p /usr/local/bin
+  sudorun install -o root -g root -m 755 "$tmp" /usr/local/bin/nos
+  rm -f "$tmp"
+  mkdir -p "${USER_HOME}/.local/bin"
+  ln -sf /usr/local/bin/nos "${USER_HOME}/.local/bin/nos"
+  if [[ ${EUID:-$(id -u)} -eq 0 && -n "${SUDO_USER:-}" ]]; then
+    chown -R "$SUDO_USER" "${USER_HOME}/.local/bin" 2>/dev/null || true
+  fi
+  echo "Installed 'nos' to /usr/local/bin/nos (linked from ~/.local/bin/nos)."
+}
+
+seed_packages_nix() {
+  local -a names=()
+  # Handles both shapes people actually write: a multi-line list and a
+  # single-line one. Stops at the first closing bracket.
+  mapfile -t names < <(awk '
+    /environment\.systemPackages[[:space:]]*=/ { grab = 1 }
+    grab { buf = buf " " $0 }
+    grab && /\]/ { grab = 0; done = 1 }
+    done {
+      sub(/^[^[]*\[/, "", buf)
+      sub(/\].*$/, "", buf)
+      sub(/#.*/, "", buf)
+      n = split(buf, a, /[[:space:]]+/)
+      for (i = 1; i <= n; i++) if (a[i] != "") print a[i]
+      exit
+    }
+  ' "$NIXOS_CFG")
+  local tmp
+  tmp="$(mktemp)"
+  {
+    printf "# Managed by 'nos'. Do not edit by hand.\n"
+    printf "# Use 'nos install' / 'nos remove' instead.\n"
+    printf '{ pkgs, ... }:\n{\n  environment.systemPackages = with pkgs; [\n'
+    if (( ${#names[@]} )); then printf '    %s\n' "${names[@]}"; fi
+    printf '  ];\n}\n'
+  } > "$tmp"
+  sudorun mkdir -p "$NOS_DIR"
+  sudorun install -o root -g root -m 644 "$tmp" "$PKGS_FILE"
+  rm -f "$tmp"
+  if (( ${#names[@]} > 0 )); then echo "Seeded ${#names[@]} existing package(s) into $PKGS_FILE."; else echo "Created empty $PKGS_FILE."; fi
+}
+
+ensure_managed_files() {
+  if [[ ! -f "$PKGS_FILE" ]]; then seed_packages_nix; fi
+  if [[ ! -f "$UNFREE_FILE" ]]; then
+    local tmp
+    tmp="$(mktemp)"
+    printf "# Managed by 'nos'.\n{ pkgs, lib, ... }:\n{\n  nixpkgs.config.allowUnfree = false;\n}\n" > "$tmp"
+    sudorun mkdir -p "$NOS_DIR"
+    sudorun install -o root -g root -m 644 "$tmp" "$UNFREE_FILE"
+    rm -f "$tmp"
+    echo "Created $UNFREE_FILE (unfree off, 'nos unfree on' to enable)."
+  fi
+}
+
+wire_config() {
+  if [[ ! -f "$NIXOS_CFG" ]]; then echo "error: $NIXOS_CFG not found." >&2; return 1; fi
+  local need_import=0 need_path=0
+  grep -q 'nos/nos-packages.nix' "$NIXOS_CFG" 2>/dev/null || need_import=1
+  grep -q 'environment.localBinInPath' "$NIXOS_CFG" 2>/dev/null || need_path=1
+  if (( need_import || need_path )); then
+    local bak="${NIXOS_CFG}.nos-backup-$(date +%s)"
+    sudorun cp "$NIXOS_CFG" "$bak"
+    echo "Backed up configuration.nix to $bak"
+  fi
+
+  # Add import for nos-packages.nix if not present
+  if (( need_import )); then
+    local tmp
+    tmp="$(mktemp)"
+    awk '
+      { n++; L[n] = $0 }
+      END {
+        ins = 0; last = 0
+        for (i = 1; i <= n; i++) {
+          if (!ins && L[i] ~ /^[[:space:]]*imports[[:space:]]*=/) ins = i
+          if (L[i] ~ /^[[:space:]]*\}[[:space:]]*$/) last = i
+        }
+        # An existing imports list may be open (append a line), complete on
+        # one line (splice into it), or absent (add the attribute).
+        mode = "new"
+        if (ins) {
+          if (L[ins] ~ /\[/ && L[ins] ~ /\][[:space:]]*;/) mode = "inline"
+          else if (L[ins] ~ /\[[[:space:]]*$/) mode = "open"
+        }
+        for (i = 1; i <= n; i++) {
+          if (i == ins && mode == "inline") {
+            line = L[i]
+            sub(/\][[:space:]]*;/, "  ./nos/nos-packages.nix ];", line)
+            print line
+            continue
+          }
+          if (i == last && mode == "new") print "  imports = [ ./nos/nos-packages.nix ];"
+          print L[i]
+          if (i == ins && mode == "open") print "    ./nos/nos-packages.nix"
+        }
+        if (last == 0 && mode == "new") print "  imports = [ ./nos/nos-packages.nix ];"
+      }
+    ' "$NIXOS_CFG" > "$tmp"
+    sudorun install -o root -g root -m 644 "$tmp" "$NIXOS_CFG"
+    rm -f "$tmp"
+    echo "Added ./nos/nos-packages.nix import to $NIXOS_CFG."
+  fi
+
+  if (( need_path )); then
+    local tmp
+    tmp="$(mktemp)"
+    awk '
+      { n++; L[n] = $0 }
+      END {
+        last = 0
+        for (i = 1; i <= n; i++) if (L[i] ~ /^[[:space:]]*\}[[:space:]]*$/) last = i
+        for (i = 1; i <= n; i++) {
+          if (i == last) {
+            print "  # Managed by nos"
+            print "  environment.localBinInPath = true;"
+          }
+          print L[i]
+        }
+      }
+    ' "$NIXOS_CFG" > "$tmp"
+    sudorun install -o root -g root -m 644 "$tmp" "$NIXOS_CFG"
+    rm -f "$tmp"
+    echo "Added environment.localBinInPath to $NIXOS_CFG."
+  fi
+  echo "Wired nos into $NIXOS_CFG."
+}
+
+main() {
+  log "nos-setup ${VERSION} installs the 'nos' package manager"
+  log "========================================================"
+
+  step "Checking system"
+  require_nixos
+  echo "NixOS detected."
+
+  step "Tuning nix.conf (binary caches + flakes + parallel builds)"
+  tune_nix_conf
+
+  step "Installing the nos command"
+  install_nos_script
+
+  step "Configuring NixOS"
+  sudorun mkdir -p "$NOS_DIR"
+  ensure_managed_files
+  wire_config
+
+  step "Done"
+  printf '\n'
+  log "Setup complete. Run in a new terminal:"
+  log "  nos install firefox       install a package"
+  log "  nos install starship      install a package with a prebuilt binary"
+  log "  nos remove firefox        remove a package"
+  log "  nos search <pattern>      search packages"
+  log "  nos list                  list installed packages"
+  log "  nos upgrade               upgrade user profile"
+  log "  nos flake enable          enable Nix flakes"
+  log "  nos rollback              roll back last generation"
+}
+
+main "$@"

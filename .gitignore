@@ -1,0 +1,9 @@
+.nos-stage-*
+*.nos
+.nos-backup-*
+*.bak-*
+nos-setup.orig
+*.tar.gz
+*.zip
+.DS_Store
+__pycache__/
