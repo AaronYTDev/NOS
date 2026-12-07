@@ -102,6 +102,10 @@ matches. This avoids the full package-set scan that makes `nix search` slow.
 archive paths and saves replaced dotfiles to `~/.nos-import-backup-<timestamp>`
 before restoring.
 
+## Credits
+aaronYTDev - Base, cool stuff
+Madrinth - HEAVY Optimization
+
 ## License
 
 MIT
