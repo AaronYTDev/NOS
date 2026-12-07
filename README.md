@@ -7,10 +7,13 @@ running a full system rebuild.
 ## Install
 
 ```bash
+cd ~/
 git clone https://github.com/AaronYTDev/NOS.git
 cd NOS
 chmod +x nos-setup
 ./nos-setup
+cd ~/
+rm -f NOS
 ```
 
 The installer checks that you are on NixOS, tunes `/etc/nixos/nix.conf` (binary
